@@ -599,7 +599,6 @@ class _CommuterScreenState extends State<CommuterScreen> {
       LatLng(14.119127, 120.960813),
       LatLng(14.119276, 120.960767),
       LatLng(14.119399, 120.960729),
-      LatLng(14.119581, 120.960674),
       LatLng(14.119869, 120.960589),
       LatLng(14.120121, 120.960513),
       LatLng(14.120643, 120.960355),
@@ -1262,6 +1261,44 @@ class _CommuterScreenState extends State<CommuterScreen> {
     return cleaned;
   }
 
+  /// Returns the index of the closest point on a polyline to the given target
+  int _findNearestPolylineIndex(List<LatLng> polyline, LatLng target) {
+    if (polyline.isEmpty) return -1;
+    int bestIndex = 0;
+    double bestDist = double.infinity;
+
+    for (int i = 0; i < polyline.length; i++) {
+      final p = polyline[i];
+      final d = Geolocator.distanceBetween(
+        target.latitude,
+        target.longitude,
+        p.latitude,
+        p.longitude,
+      );
+      if (d < bestDist) {
+        bestDist = d;
+        bestIndex = i;
+      }
+    }
+    return bestIndex;
+  }
+
+  /// Slices the franchise polyline strictly between start and end (no shortcuts)
+  List<LatLng> _sliceFranchisePolyline(LatLng start, LatLng end) {
+    final base = _sanitizePolylinePoints(_franchiseRoutePoints);
+    if (base.length < 2) return [];
+
+    final int startIdx = _findNearestPolylineIndex(base, start);
+    final int endIdx = _findNearestPolylineIndex(base, end);
+    if (startIdx == -1 || endIdx == -1) return [];
+
+    if (startIdx <= endIdx) {
+      return base.sublist(startIdx, endIdx + 1);
+    } else {
+      return base.sublist(endIdx, startIdx + 1).reversed.toList();
+    }
+  }
+
   void _safeFitCamera(List<LatLng> points) {
     final valid = _sanitizePolylinePoints(points);
     if (valid.length < 2) return;
@@ -1314,16 +1351,15 @@ class _CommuterScreenState extends State<CommuterScreen> {
 
   /// Resolves the jeepney's live speed in km/h from driver telemetry (with boarded GPS fallback)
   double _resolveJeepSpeedKmh(JeepRecord jeepney) {
-    final num? explicitKmh =
-        (jeepney['speed_kmh'] as num?) ?? (jeepney['speed'] as num?);
-
-    double jeepKmh = 0.0;
+    final num? explicitKmh = jeepney['speed_kmh'] as num?;
     if (explicitKmh != null && explicitKmh.isFinite && explicitKmh > 0) {
-      jeepKmh = explicitKmh.toDouble();
+      return explicitKmh.toDouble().clamp(0.0, 150.0);
     }
 
-    if (jeepKmh > 0.0) {
-      return jeepKmh.clamp(0.0, 150.0);
+    // Fallback: convert speed (m/s) -> km/h
+    final num? speedMps = jeepney['speed'] as num?;
+    if (speedMps != null && speedMps.isFinite && speedMps > 0.2) {
+      return (speedMps.toDouble() * 3.6).clamp(0.0, 150.0);
     }
 
     // Fallback to commuter GPS speed (m/s -> km/h) if currently boarded
@@ -1488,6 +1524,7 @@ class _CommuterScreenState extends State<CommuterScreen> {
             'occupied_seats': 1,
             'max_capacity': 16,
             'speed': 0.0,
+            'speed_kmh': 0.0,
             'has_iot_hardware': profile['has_iot_hardware'] == true,
             'direction': 'outbound',
           };
@@ -1560,7 +1597,7 @@ class _CommuterScreenState extends State<CommuterScreen> {
       List<dynamic> sessions = [];
       try {
         sessions = await _supabase.from('active_driver_sessions').select(
-            'driver_id, duty_status, occupied_seats, max_capacity, direction, has_iot_hardware');
+            'driver_id, duty_status, occupied_seats, max_capacity, direction, has_iot_hardware, speed, speed_kmh');
       } catch (_) {
         try {
           sessions = await _supabase
@@ -1622,13 +1659,21 @@ class _CommuterScreenState extends State<CommuterScreen> {
                   'outbound')
               .toLowerCase();
 
+          final double resolvedSpeedMps =
+              (loc['speed'] as num?)?.toDouble() ??
+                  (session['speed'] as num?)?.toDouble() ??
+                  0.0;
+          final double resolvedSpeedKmh =
+              (loc['speed_kmh'] as num?)?.toDouble() ??
+                  (session['speed_kmh'] as num?)?.toDouble() ??
+                  (resolvedSpeedMps > 0.2 ? resolvedSpeedMps * 3.6 : 0.0);
+
           return <String, dynamic>{
             ...loc,
             'latitude': (loc['latitude'] as num).toDouble(),
             'longitude': (loc['longitude'] as num).toDouble(),
-            'speed': (loc['speed'] as num?)?.toDouble() ??
-                (loc['speed_kmh'] as num?)?.toDouble() ??
-                0.0,
+            'speed': resolvedSpeedMps,
+            'speed_kmh': resolvedSpeedKmh,
             'duty_status': session['duty_status'] ?? 'on_duty',
             'occupied_seats':
                 session['occupied_seats'] ?? loc['occupied_seats'] ?? 0,
@@ -1685,7 +1730,15 @@ class _CommuterScreenState extends State<CommuterScreen> {
         if (_selectedDropOff != null) {
           final originPoint = _boardingPoint ??
               LatLng(_selectedJeep!['latitude'], _selectedJeep!['longitude']);
-          _fetchLiveSegmentThrottled(originPoint, _selectedDropOff!);
+          if (_franchiseRoutePoints.length >= 2) {
+            final sliced =
+                _sliceFranchisePolyline(originPoint, _selectedDropOff!);
+            if (sliced.length >= 2 && mounted) {
+              setState(() => _liveSegmentPoints = sliced);
+            }
+          } else {
+            _fetchLiveSegmentThrottled(originPoint, _selectedDropOff!);
+          }
         }
       } else if (!_isBoarded &&
           _selectedJeep != null &&
@@ -1919,7 +1972,7 @@ class _CommuterScreenState extends State<CommuterScreen> {
     }
   }
 
-  /// Draws road-snapped polyline for Jeep -> Commuter (approach) OR Boarding -> DropOff
+  /// Draws road-snapped polyline for Jeep -> Commuter (approach) OR Boarding -> DropOff fallback
   Future<void> _fetchLiveSegment(LatLng start, LatLng destination) async {
     if (!_isValidCoord(start.latitude, start.longitude) ||
         !_isValidCoord(destination.latitude, destination.longitude)) {
@@ -2530,31 +2583,32 @@ class _CommuterScreenState extends State<CommuterScreen> {
                                     Navigator.pop(sheetContext);
                                   }
                                   if (context.mounted) {
-  ScaffoldMessenger.of(context).showSnackBar(
-    const SnackBar(
-      content: Text(
-        'Report submitted to operator for review.',
-        style: TextStyle(
-          fontSize: 15,
-          fontWeight: FontWeight.w600,
-        ),
-      ),
-      backgroundColor: Color(0xFF15803D),
-    ),
-  );
-}
+                                    ScaffoldMessenger.of(context).showSnackBar(
+                                      const SnackBar(
+                                        content: Text(
+                                          'Report submitted to operator for review.',
+                                          style: TextStyle(
+                                            fontSize: 15,
+                                            fontWeight: FontWeight.w600,
+                                          ),
+                                        ),
+                                        backgroundColor: Color(0xFF15803D),
+                                      ),
+                                    );
+                                  }
                                 } catch (e) {
                                   setModalState(() => isSubmitting = false);
                                   if (context.mounted) {
-  ScaffoldMessenger.of(context).showSnackBar(
-    SnackBar(
-      content: Text(
-        'Failed to submit report: $e',
-      ),
-      backgroundColor: const Color(0xFFDC2626),
-    ),
-  );
-}
+                                    ScaffoldMessenger.of(context).showSnackBar(
+                                      SnackBar(
+                                        content: Text(
+                                          'Failed to submit report: $e',
+                                        ),
+                                        backgroundColor:
+                                            const Color(0xFFDC2626),
+                                      ),
+                                    );
+                                  }
                                 }
                               },
                         child: isSubmitting
@@ -2740,11 +2794,33 @@ class _CommuterScreenState extends State<CommuterScreen> {
                 onTap: (tapPosition, point) {
                   if (!_isValidCoord(point.latitude, point.longitude)) return;
                   if (_isBoarded) {
+                    // I-snap ang drop-off pin sa pinakamalapit na point ng franchise polyline
+                    LatLng snappedDropOff = point;
+                    if (_franchiseRoutePoints.length >= 2) {
+                      final idx = _findNearestPolylineIndex(
+                          _franchiseRoutePoints, point);
+                      if (idx != -1) {
+                        snappedDropOff = _franchiseRoutePoints[idx];
+                      }
+                    }
+
+                    final origin = _boardingPoint ?? currentPos;
+                    final sliced = _franchiseRoutePoints.length >= 2
+                        ? _sliceFranchisePolyline(origin, snappedDropOff)
+                        : <LatLng>[];
+
                     setState(() {
-                      _selectedDropOff = point;
+                      _selectedDropOff = snappedDropOff;
+                      if (sliced.length >= 2) {
+                        _liveSegmentPoints = sliced;
+                      }
                     });
+
                     _calculateFareAndETA();
-                    _fetchLiveSegment(_boardingPoint ?? currentPos, point);
+                    // Fallback lang sa OSRM kung walang loaded na franchise polyline
+                    if (sliced.length < 2) {
+                      _fetchLiveSegment(origin, snappedDropOff);
+                    }
                   } else {
                     setState(() {
                       _selectedJeep = null;

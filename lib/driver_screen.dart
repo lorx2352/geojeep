@@ -42,6 +42,9 @@ class _DriverScreenState extends State<DriverScreen> {
     'indang_olivarez': (14.197066, 120.877679),
   };
 
+  // Near real-time ~1s interval so coordinates, speed, and battery stay responsive
+  static const Duration _gpsUpsertMinInterval = Duration(milliseconds: 1000);
+
   bool _isDriving = false;
   bool _isLoading = true;
   bool _isStartingDuty = false;
@@ -67,6 +70,7 @@ class _DriverScreenState extends State<DriverScreen> {
   bool _isBleConnected = false;
 
   Position? _lastPosition;
+  DateTime? _lastLocationSyncAt;
   StreamSubscription<Position>? _positionStream;
   RealtimeChannel? _driverProfileChannel;
   final _supabase = Supabase.instance.client;
@@ -91,6 +95,12 @@ class _DriverScreenState extends State<DriverScreen> {
 
   bool get _isLowBattery =>
       _batteryLevel != null && _batteryLevel! <= 20 && !_isCharging;
+
+  double get _currentSpeedKmh {
+    final pos = _lastPosition;
+    if (pos == null || !pos.speed.isFinite || pos.speed <= 0.2) return 0.0;
+    return double.parse((pos.speed * 3.6).toStringAsFixed(1));
+  }
 
   @override
   void initState() {
@@ -124,12 +134,11 @@ class _DriverScreenState extends State<DriverScreen> {
 
     _batteryStateSub = _battery.onBatteryStateChanged.listen((state) {
       if (!mounted) return;
-      setState(() => _batteryState = state);
       _refreshBatteryStatus(syncToBackend: true);
     });
 
     _batteryPollTimer = Timer.periodic(
-      const Duration(seconds: 45),
+      const Duration(seconds: 20),
       (_) => _refreshBatteryStatus(syncToBackend: true),
     );
   }
@@ -141,6 +150,8 @@ class _DriverScreenState extends State<DriverScreen> {
       if (!mounted) return;
 
       final previousLevel = _batteryLevel;
+      final previousState = _batteryState;
+
       setState(() {
         _batteryLevel = level;
         _batteryState = state;
@@ -148,7 +159,8 @@ class _DriverScreenState extends State<DriverScreen> {
 
       _evaluateBatteryAlerts(level, state);
 
-      if (syncToBackend && previousLevel != level) {
+      if (syncToBackend &&
+          (previousLevel != level || previousState != state)) {
         await _upsertTelemetryTables(
           isActive: _isDriving,
           occupiedSeats: _occupiedSeats,
@@ -641,7 +653,6 @@ class _DriverScreenState extends State<DriverScreen> {
     final cleanRouteCode = _sanitizeRouteCode(_assignedRouteCode);
     final alertMessage = '$driverLabel$plateLabel went OFF DUTY.';
 
-    // Resolve off-duty coordinates so the operator can view the exact pin on the map
     Position? coordSource = _lastPosition;
     if (coordSource == null ||
         !_isValidCoord(coordSource.latitude, coordSource.longitude)) {
@@ -652,14 +663,14 @@ class _DriverScreenState extends State<DriverScreen> {
       }
     }
 
-    final double? offDutyLat =
-        (coordSource != null && _isValidCoord(coordSource.latitude, coordSource.longitude))
-            ? coordSource.latitude
-            : null;
-    final double? offDutyLng =
-        (coordSource != null && _isValidCoord(coordSource.latitude, coordSource.longitude))
-            ? coordSource.longitude
-            : null;
+    final double? offDutyLat = (coordSource != null &&
+            _isValidCoord(coordSource.latitude, coordSource.longitude))
+        ? coordSource.latitude
+        : null;
+    final double? offDutyLng = (coordSource != null &&
+            _isValidCoord(coordSource.latitude, coordSource.longitude))
+        ? coordSource.longitude
+        : null;
 
     try {
       await _supabase.from('operator_notifications').insert({
@@ -706,109 +717,115 @@ class _DriverScreenState extends State<DriverScreen> {
       _lastPosition = position;
     }
 
-    final effectivePos = _lastPosition;
-    final nowIso = DateTime.now().toUtc().toIso8601String();
+    final fallback =
+        _routeOriginCoords[_sanitizeRouteCode(_assignedRouteCode)] ??
+            (14.129731, 120.860884);
+
+    final bool hasValidLastPos = _lastPosition != null &&
+        _isValidCoord(_lastPosition!.latitude, _lastPosition!.longitude);
+
+    final double lat = hasValidLastPos ? _lastPosition!.latitude : fallback.$1;
+    final double lng = hasValidLastPos ? _lastPosition!.longitude : fallback.$2;
+
+    final nowUtc = DateTime.now().toUtc();
+    final nowIso = nowUtc.toIso8601String();
     final dir = _isReturnTrip ? 'return' : 'outbound';
     final cleanRouteCode = _sanitizeRouteCode(_assignedRouteCode);
 
-    final sessionBase = <String, dynamic>{
+    final double speedMps = (hasValidLastPos &&
+            _lastPosition!.speed.isFinite &&
+            _lastPosition!.speed > 0.2)
+        ? _lastPosition!.speed
+        : 0.0;
+    final double speedKmh = _currentSpeedKmh;
+
+    final sessionPayload = <String, dynamic>{
       'driver_id': widget.driverId,
       'duty_status': isActive ? 'on_duty' : 'off_duty',
       'route_code': cleanRouteCode,
       'occupied_seats': occupiedSeats,
       'max_capacity': _maxCapacity,
       'last_updated': nowIso,
-      if (effectivePos != null) ...{
-        'latitude': effectivePos.latitude,
-        'longitude': effectivePos.longitude,
-        'heading': effectivePos.heading,
-        'speed': effectivePos.speed,
-      },
+      'latitude': lat,
+      'longitude': lng,
+      'heading': hasValidLastPos ? _lastPosition!.heading : 0.0,
+      'speed': speedMps,
+      'speed_kmh': speedKmh,
+      'direction': dir,
+      'has_iot_hardware': _hasIotHardware,
+      if (_batteryLevel != null) 'battery_level': _batteryLevel,
+      'is_charging': _isCharging,
     };
 
-    final locationBase = <String, dynamic>{
+    final locationPayload = <String, dynamic>{
       'driver_id': widget.driverId,
       'is_active': isActive,
       'route_code': cleanRouteCode,
       'occupied_seats': occupiedSeats,
       'max_capacity': _maxCapacity,
       'last_updated': nowIso,
-      if (effectivePos != null) ...{
-        'latitude': effectivePos.latitude,
-        'longitude': effectivePos.longitude,
-      },
-    };
-
-    final batteryExtras = <String, dynamic>{
+      'latitude': lat,
+      'longitude': lng,
+      'speed': speedMps,
+      'speed_kmh': speedKmh,
+      'direction': dir,
+      'has_iot_hardware': _hasIotHardware,
       if (_batteryLevel != null) 'battery_level': _batteryLevel,
       'is_charging': _isCharging,
     };
 
+    debugPrint(
+      'GeoJeep sync -> driver=${widget.driverId} active=$isActive speed=$speedMps m/s ($speedKmh km/h) bat=$_batteryLevel charging=$_isCharging lat=$lat lng=$lng',
+    );
+
+    await Future.wait([
+      _upsertActiveSessionRow(sessionPayload, isActive),
+      _upsertDriverLocationRow(locationPayload, isActive),
+    ]);
+
+    _lastLocationSyncAt = nowUtc;
+  }
+
+  Future<void> _upsertActiveSessionRow(
+    Map<String, dynamic> payload,
+    bool isActive,
+  ) async {
     try {
-      await _supabase.from('active_driver_sessions').upsert({
-        ...sessionBase,
-        'direction': dir,
-        'has_iot_hardware': _hasIotHardware,
-        ...batteryExtras,
-      });
-    } catch (_) {
-      try {
-        await _supabase.from('active_driver_sessions').upsert({
-          ...sessionBase,
-          'direction': dir,
-          'has_iot_hardware': _hasIotHardware,
-        });
-      } catch (_) {
-        try {
-          await _supabase.from('active_driver_sessions').upsert(sessionBase);
-        } catch (e) {
-          debugPrint('Error syncing active_driver_sessions: $e');
-          if (mounted && isActive) {
-            ScaffoldMessenger.of(context).showSnackBar(
-              SnackBar(
-                backgroundColor: Colors.redAccent,
-                content: Text(
-                  'Session sync error: $e',
-                  style: const TextStyle(fontSize: 15.5),
-                ),
-              ),
-            );
-          }
-        }
+      await _supabase.from('active_driver_sessions').upsert(payload);
+    } catch (e) {
+      debugPrint('Error syncing active_driver_sessions: $e');
+      if (mounted && isActive) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            backgroundColor: Colors.redAccent,
+            content: Text(
+              'Session sync error: $e',
+              style: const TextStyle(fontSize: 15.5),
+            ),
+          ),
+        );
       }
     }
+  }
 
+  Future<void> _upsertDriverLocationRow(
+    Map<String, dynamic> payload,
+    bool isActive,
+  ) async {
     try {
-      await _supabase.from('driver_locations').upsert({
-        ...locationBase,
-        'direction': dir,
-        'has_iot_hardware': _hasIotHardware,
-        ...batteryExtras,
-      });
-    } catch (_) {
-      try {
-        await _supabase.from('driver_locations').upsert({
-          ...locationBase,
-          'direction': dir,
-          'has_iot_hardware': _hasIotHardware,
-        });
-      } catch (_) {
-        try {
-          await _supabase.from('driver_locations').upsert(locationBase);
-        } catch (e) {
-          debugPrint('Error syncing driver_locations: $e');
-          if (mounted && isActive) {
-            ScaffoldMessenger.of(context).showSnackBar(
-              SnackBar(
-                backgroundColor: Colors.redAccent,
-                content: Text(
-                  'GPS broadcast error: $e',
-                  style: const TextStyle(fontSize: 15.5),
-                ),
-              ),
-            );
-          }
-        }
+      await _supabase.from('driver_locations').upsert(payload);
+    } catch (e) {
+      debugPrint('Error syncing driver_locations: $e');
+      if (mounted && isActive) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            backgroundColor: Colors.redAccent,
+            content: Text(
+              'GPS broadcast error: $e',
+              style: const TextStyle(fontSize: 15.5),
+            ),
+          ),
+        );
       }
     }
   }
@@ -1112,17 +1129,10 @@ class _DriverScreenState extends State<DriverScreen> {
   }
 
   Future<Position?> _acquireBestInitialPosition() async {
-    try {
-      final pos = await Geolocator.getCurrentPosition(
-        locationSettings: const LocationSettings(
-          accuracy: LocationAccuracy.high,
-          timeLimit: Duration(seconds: 6),
-        ),
-      );
-      if (_isValidCoord(pos.latitude, pos.longitude)) {
-        return pos;
-      }
-    } catch (_) {}
+    if (_lastPosition != null &&
+        _isValidCoord(_lastPosition!.latitude, _lastPosition!.longitude)) {
+      return _lastPosition;
+    }
 
     try {
       final lastKnown = await Geolocator.getLastKnownPosition();
@@ -1132,10 +1142,17 @@ class _DriverScreenState extends State<DriverScreen> {
       }
     } catch (_) {}
 
-    if (_lastPosition != null &&
-        _isValidCoord(_lastPosition!.latitude, _lastPosition!.longitude)) {
-      return _lastPosition;
-    }
+    try {
+      final pos = await Geolocator.getCurrentPosition(
+        locationSettings: const LocationSettings(
+          accuracy: LocationAccuracy.high,
+          timeLimit: Duration(milliseconds: 2500),
+        ),
+      );
+      if (_isValidCoord(pos.latitude, pos.longitude)) {
+        return pos;
+      }
+    } catch (_) {}
 
     final fallback =
         _routeOriginCoords[_sanitizeRouteCode(_assignedRouteCode)] ??
@@ -1162,8 +1179,8 @@ class _DriverScreenState extends State<DriverScreen> {
     if (defaultTargetPlatform == TargetPlatform.android) {
       locationSettings = AndroidSettings(
         accuracy: LocationAccuracy.high,
-        distanceFilter: 5,
-        forceLocationManager: true,
+        distanceFilter: 0,
+        intervalDuration: const Duration(milliseconds: 1000),
         foregroundNotificationConfig: const ForegroundNotificationConfig(
           notificationText:
               "GeoJeep is broadcasting your GPS location to commuters",
@@ -1174,23 +1191,29 @@ class _DriverScreenState extends State<DriverScreen> {
     } else if (defaultTargetPlatform == TargetPlatform.iOS) {
       locationSettings = AppleSettings(
         accuracy: LocationAccuracy.high,
-        distanceFilter: 5,
+        distanceFilter: 0,
         pauseLocationUpdatesAutomatically: false,
         showBackgroundLocationIndicator: true,
       );
     } else {
       locationSettings = const LocationSettings(
         accuracy: LocationAccuracy.high,
-        distanceFilter: 5,
+        distanceFilter: 0,
       );
     }
 
     _positionStream = Geolocator.getPositionStream(
       locationSettings: locationSettings,
     ).listen((Position position) {
-      if (_isValidCoord(position.latitude, position.longitude)) {
-        _updateLocationInDatabase(position);
+      if (!_isValidCoord(position.latitude, position.longitude)) return;
+
+      _lastPosition = position;
+      final now = DateTime.now().toUtc();
+      if (_lastLocationSyncAt != null &&
+          now.difference(_lastLocationSyncAt!) < _gpsUpsertMinInterval) {
+        return;
       }
+      _updateLocationInDatabase(position);
     });
   }
 

@@ -37,7 +37,51 @@ class _OperatorDashboardScreenState extends State<OperatorDashboardScreen> {
     'indang_olivarez': 'Indang ⇄ Olivarez',
   };
 
+  // Exact Franchise Polylines for Fleet Route Deviation Check
+  static const Map<String, List<LatLng>> _franchisePolylines = {
+    'alfonso_olivarez': [
+      LatLng(14.129731, 120.860884),
+      LatLng(14.120862, 120.863345),
+      LatLng(14.110193, 120.872806),
+      LatLng(14.099742, 120.881571),
+      LatLng(14.088270, 120.881388),
+      LatLng(14.085834, 120.887959),
+      LatLng(14.088241, 120.895139),
+      LatLng(14.089149, 120.902839),
+      LatLng(14.088064, 120.907432),
+      LatLng(14.090990, 120.911551),
+      LatLng(14.096578, 120.917017),
+      LatLng(14.102352, 120.949430),
+      LatLng(14.103275, 120.932515),
+      LatLng(14.102758, 120.940684),
+      LatLng(14.095324, 120.940190),
+      LatLng(14.099228, 120.943913),
+      LatLng(14.102523, 120.950473),
+      LatLng(14.108022, 120.955598),
+      LatLng(14.115147, 120.962007),
+      LatLng(14.122578, 120.959232),
+    ],
+    'indang_olivarez': [
+      LatLng(14.197066, 120.877679),
+      LatLng(14.196557, 120.875766),
+      LatLng(14.194001, 120.878318),
+      LatLng(14.185553, 120.883254),
+      LatLng(14.181122, 120.889284),
+      LatLng(14.171024, 120.895365),
+      LatLng(14.156539, 120.903099),
+      LatLng(14.145265, 120.904213),
+      LatLng(14.132325, 120.903275),
+      LatLng(14.121906, 120.908589),
+      LatLng(14.111075, 120.910867),
+      LatLng(14.098978, 120.918126),
+      LatLng(14.102352, 120.949430),
+      LatLng(14.108022, 120.955598),
+      LatLng(14.122559, 120.959133),
+    ],
+  };
+
   bool _isLoading = false;
+  bool _isFleetMapReady = false;
   int _selectedTabIndex = 0; // 0 = Fleet Roster, 1 = Live Map, 2 = Driver Reports
 
   List<DriverRecord> _fleetDrivers = [];
@@ -91,15 +135,32 @@ class _OperatorDashboardScreenState extends State<OperatorDashboardScreen> {
 
   double _parseSpeedKmh(Map<String, dynamic>? row) {
     if (row == null) return 0.0;
-    final num? raw = (row['speed_kmh'] as num?) ?? (row['speed'] as num?);
-    if (raw == null || !raw.isFinite || raw <= 0) return 0.0;
-    return raw.toDouble().clamp(0.0, 150.0);
+    final num? explicitKmh = row['speed_kmh'] as num?;
+    if (explicitKmh != null && explicitKmh.isFinite && explicitKmh > 0) {
+      return explicitKmh.toDouble().clamp(0.0, 150.0);
+    }
+
+    final num? speedMps = row['speed'] as num?;
+    if (speedMps != null && speedMps.isFinite && speedMps > 0.2) {
+      return (speedMps.toDouble() * 3.6).clamp(0.0, 150.0);
+    }
+
+    return 0.0;
   }
 
   double? _parseCoord(dynamic val) {
     if (val is num && val.isFinite) return val.toDouble();
     if (val is String) return double.tryParse(val);
     return null;
+  }
+
+  void _safeMoveFleetMap(LatLng target, double zoom) {
+    if (!_isFleetMapReady) return;
+    try {
+      _fleetMapController.move(target, zoom);
+    } catch (e) {
+      debugPrint('Safe fleet map move skipped: $e');
+    }
   }
 
   (double?, double?) _resolveOffDutyCoordinates(DriverRecord alert) {
@@ -1493,9 +1554,8 @@ class _OperatorDashboardScreenState extends State<OperatorDashboardScreen> {
 
     if (lat != null && lng != null) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        try {
-          _fleetMapController.move(LatLng(lat, lng), 16.0);
-        } catch (_) {}
+        if (!mounted) return;
+        _safeMoveFleetMap(LatLng(lat, lng), 16.0);
       });
     } else {
       ScaffoldMessenger.of(context).showSnackBar(
@@ -2490,7 +2550,12 @@ class _OperatorDashboardScreenState extends State<OperatorDashboardScreen> {
     final bool selected = _selectedTabIndex == index;
     return Expanded(
       child: GestureDetector(
-        onTap: () => setState(() => _selectedTabIndex = index),
+        onTap: () {
+          setState(() {
+            _selectedTabIndex = index;
+            if (index != 1) _isFleetMapReady = false;
+          });
+        },
         child: AnimatedContainer(
           duration: const Duration(milliseconds: 180),
           padding: const EdgeInsets.symmetric(vertical: 11, horizontal: 6),
@@ -2566,6 +2631,12 @@ class _OperatorDashboardScreenState extends State<OperatorDashboardScreen> {
           )
         : _defaultMapCenter;
 
+    final String activeRouteCode = _normalizeRouteCode(
+      selectedDriver?['designated_route_code']?.toString() ?? '',
+    );
+    final List<LatLng>? activeRoutePolyline =
+        _franchisePolylines[activeRouteCode];
+
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -2623,6 +2694,11 @@ class _OperatorDashboardScreenState extends State<OperatorDashboardScreen> {
                 options: MapOptions(
                   initialCenter: initialCenter,
                   initialZoom: 13.5,
+                  onMapReady: () {
+                    if (mounted) {
+                      setState(() => _isFleetMapReady = true);
+                    }
+                  },
                 ),
                 children: [
                   TileLayer(
@@ -2630,6 +2706,18 @@ class _OperatorDashboardScreenState extends State<OperatorDashboardScreen> {
                         'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
                     userAgentPackageName: 'com.geojeeps.tracker',
                   ),
+                  if (activeRoutePolyline != null &&
+                      activeRoutePolyline.length >= 2)
+                    PolylineLayer(
+                      polylines: [
+                        Polyline(
+                          points: activeRoutePolyline,
+                          strokeWidth: 4.5,
+                          color: _glowGold.withValues(alpha: 0.75),
+                          strokeCap: StrokeCap.round,
+                        ),
+                      ],
+                    ),
                   MarkerLayer(
                     markers: driversWithLocation.map((driver) {
                       final dId = driver['id'].toString();
@@ -2655,7 +2743,7 @@ class _OperatorDashboardScreenState extends State<OperatorDashboardScreen> {
                         child: GestureDetector(
                           onTap: () {
                             setState(() => _focusedDriverId = dId);
-                            _fleetMapController.move(LatLng(lat, lng), 16.0);
+                            _safeMoveFleetMap(LatLng(lat, lng), 16.0);
                           },
                           child: Column(
                             mainAxisSize: MainAxisSize.min,
